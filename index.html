@@ -407,29 +407,26 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
         import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, updateDoc, onSnapshot, collection, increment } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, doc, setDoc, getDoc, getDocs, addDoc, deleteDoc, updateDoc, onSnapshot, collection, increment } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // --- 0. 클라우드 데이터베이스 초기화 ---
-        const appId = typeof __app_id !== 'undefined' ? __app_id : 'cake-contest-c57ae';
-        
-        // GitHub/Vercel 배포용 Firebase 프로젝트 설정값 적용 완료
-        const fallbackConfig = {
-            apiKey: "AIzaSyDt623eKxocjONCCE0M4cRwOGuPOA_quuM",
-            authDomain: "cake-contest-c57ae.firebaseapp.com",
-            projectId: "cake-contest-c57ae",
-            storageBucket: "cake-contest-c57ae.firebasestorage.app",
-            messagingSenderId: "615434865267",
-            appId: "1:615434865267:web:dff395466d2dca937fb806"
-        };
-
         const firebaseConfig = typeof __firebase_config !== 'undefined' 
             ? JSON.parse(__firebase_config) 
-            : fallbackConfig;
+            : {
+                apiKey: "AIzaSyDt623eKxocjONCCE0M4cRwOGuPOA_quuM",
+                authDomain: "cake-contest-c57ae.firebaseapp.com",
+                projectId: "cake-contest-c57ae",
+                storageBucket: "cake-contest-c57ae.firebasestorage.app",
+                messagingSenderId: "615434865267",
+                appId: "1:615434865267:web:dff395466d2dca937fb806"
+            };
 
         let db = null;
         let auth = null;
         let currentAuthUser = null;
         let isCloudReady = false;
+        let cloudErrorMsg = "";
+        let unsubscribes = [];
 
         // --- 1. 전역 상태 변수 ---
         const SECRET_ADMIN_ID = "dhrwjd"; // 로그인 이름 시크릿 관리자 코드
@@ -455,88 +452,116 @@
             renderApp();
 
             try {
-                // 설정이 유효한 경우 클라우드 연결 시작
-                if (firebaseConfig && firebaseConfig.apiKey && firebaseConfig.apiKey !== "YOUR_API_KEY") {
-                    const app = initializeApp(firebaseConfig);
-                    auth = getAuth(app);
-                    db = getFirestore(app);
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
 
-                    // RULE 3: 인증을 먼저 완료한 뒤 실시간 리스너 연결
-                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-                        const cred = await signInWithCustomToken(auth, __initial_auth_token);
-                        currentAuthUser = cred.user;
-                    } else {
-                        const cred = await signInAnonymously(auth);
-                        currentAuthUser = cred.user;
-                    }
-
-                    isCloudReady = true;
-                    setupRealtimeListeners();
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    const cred = await signInWithCustomToken(auth, __initial_auth_token);
+                    currentAuthUser = cred.user;
                 } else {
-                    updateCloudBadge(false, "로컬 테스트 모드 (Vercel 배포 시 Firebase 설정 필요)");
+                    const cred = await signInAnonymously(auth);
+                    currentAuthUser = cred.user;
                 }
+
+                isCloudReady = true;
+                updateCloudBadge(true, "클라우드 실시간 동기화 연결됨");
+                setupRealtimeListeners();
             } catch (error) {
                 console.error("클라우드 연결 초기화 오류:", error);
-                updateCloudBadge(false, "오프라인 모드 (연결 확인 필요)");
+                cloudErrorMsg = `${error.code || 'ERROR'}: ${error.message}`;
+                updateCloudBadge(false, `인증 오류 (${error.code || '오류'}) - 로컬 모드로 동작 중`);
+                loadLocalFallback();
             }
         };
+
+        // 로컬 백업 저장소 (Firebase 권한 설정 전에도 테스트 가능하도록 지원)
+        function loadLocalFallback() {
+            try {
+                const savedEntries = localStorage.getItem('cake_entries_backup');
+                const savedVotes = localStorage.getItem('cake_votes_backup');
+                const savedMode = localStorage.getItem('cake_mode_backup');
+                if (savedEntries) appState.entries = JSON.parse(savedEntries);
+                if (savedVotes) appState.votedRecords = JSON.parse(savedVotes);
+                if (savedMode) appState.mode = savedMode;
+                renderApp();
+            } catch (e) {}
+        }
+
+        function saveLocalFallback() {
+            try {
+                localStorage.setItem('cake_entries_backup', JSON.stringify(appState.entries));
+                localStorage.setItem('cake_votes_backup', JSON.stringify(appState.votedRecords));
+                localStorage.setItem('cake_mode_backup', appState.mode);
+            } catch (e) {}
+        }
 
         function updateCloudBadge(connected, text) {
             const badge = document.getElementById('cloud-status-badge');
             if (!badge) return;
             if (connected) {
                 badge.className = "ml-2 text-xs bg-emerald-100 text-emerald-700 px-2.5 py-0.5 rounded-full font-sans font-bold";
-                badge.textContent = "● " + (text || "실시간 동기화 연결됨");
+                badge.textContent = "● " + text;
             } else {
-                badge.className = "ml-2 text-xs bg-amber-100 text-amber-700 px-2.5 py-0.5 rounded-full font-sans font-bold";
+                badge.className = "ml-2 text-xs bg-red-100 text-red-700 px-2.5 py-0.5 rounded-full font-sans font-bold";
                 badge.textContent = "● " + text;
             }
         }
 
-        // --- 2-1. 실시간 데이터 구독 (모든 기기 동시 반영) ---
+        // --- 2-1. 실시간 데이터 구독 (최상위 표준 컬렉션 사용) ---
         function setupRealtimeListeners() {
-            if (!currentAuthUser || !db) return;
+            if (!db) return;
+            clearListeners();
+
+            const handlePermissionError = (context, err) => {
+                console.warn(`${context} (${err.code}): Firebase 콘솔에서 Firestore 규칙을 게시하면 실시간 동기화가 활성화됩니다.`);
+                isCloudReady = false;
+                cloudErrorMsg = "Firebase Firestore 규칙(Rules)에서 allow read, write: if true; 설정 후 게시해주세요.";
+                updateCloudBadge(false, `Firestore 규칙 설정 필요 (${err.code})`);
+                clearListeners();
+                loadLocalFallback();
+            };
 
             // 1) 콘테스트 설정 (현재 단계: submit / vote) 실시간 감시
-            const settingsDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'contest_meta', 'settings');
-            onSnapshot(settingsDocRef, (snapshot) => {
+            const settingsDocRef = doc(db, 'contest_meta', 'settings');
+            const unsubSettings = onSnapshot(settingsDocRef, (snapshot) => {
                 if (snapshot.exists()) {
                     const data = snapshot.data();
                     if (data.mode && appState.mode !== data.mode) {
                         appState.mode = data.mode;
-                        // 관리자가 화면 모드를 전환하면 학생 로그인 세션 초기화 후 새 단계 표시
                         appState.currentUser = null;
                         appState.currentVoter = null;
                         renderApp();
                     }
                 } else {
-                    // 초기 문서가 없으면 생성
-                    setDoc(settingsDocRef, { mode: 'submit' }).catch(() => {});
+                    setDoc(settingsDocRef, { mode: 'submit' }).catch((e) => {
+                        handlePermissionError("초기 설정 생성", e);
+                    });
                 }
-            }, (err) => console.error("설정 동기화 오류:", err));
+            }, (err) => handlePermissionError("설정 동기화", err));
 
             // 2) 제출된 케이크 작품 목록 실시간 감시
-            const entriesColRef = collection(db, 'artifacts', appId, 'public', 'data', 'cake_entries');
-            onSnapshot(entriesColRef, (snapshot) => {
+            const entriesColRef = collection(db, 'cake_entries');
+            const unsubEntries = onSnapshot(entriesColRef, (snapshot) => {
                 const list = [];
                 snapshot.forEach((docSnap) => {
                     list.push({ id: docSnap.id, ...docSnap.data() });
                 });
-                // 등록 시간순 정렬 (JS 메모리 정렬)
                 list.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
                 appState.entries = list;
+                isCloudReady = true;
+                updateCloudBadge(true, "클라우드 실시간 동기화 연결됨");
 
-                // 현재 보고 있는 화면에 따라 즉시 갱신
                 if (appState.isAdmin) {
                     renderAdminDashboard();
                 } else if (appState.mode === 'vote' && appState.currentVoter) {
                     renderVotingPage();
                 }
-            }, (err) => console.error("작품 목록 동기화 오류:", err));
+            }, (err) => handlePermissionError("작품 목록 동기화", err));
 
-            // 3) 학생별 투표 기록 실시간 감시 (학번당 1투표 엄격 제한)
-            const votesColRef = collection(db, 'artifacts', appId, 'public', 'data', 'vote_records');
-            onSnapshot(votesColRef, (snapshot) => {
+            // 3) 학생별 투표 기록 실시간 감시
+            const votesColRef = collection(db, 'vote_records');
+            const unsubVotes = onSnapshot(votesColRef, (snapshot) => {
                 const records = {};
                 snapshot.forEach((docSnap) => {
                     records[docSnap.id] = docSnap.data().cakeId;
@@ -546,10 +571,19 @@
                 if (appState.mode === 'vote' && appState.currentVoter && !appState.isAdmin) {
                     renderVotingPage();
                 }
-            }, (err) => console.error("투표 기록 동기화 오류:", err));
+            }, (err) => handlePermissionError("투표 기록 동기화", err));
+
+            unsubscribes = [unsubSettings, unsubEntries, unsubVotes];
         }
 
-        // 로그인 창 옵션 생성 (제출용 반/모둠 + 투표용 반/번호)
+        function clearListeners() {
+            unsubscribes.forEach(unsub => {
+                try { unsub(); } catch (e) {}
+            });
+            unsubscribes = [];
+        }
+
+        // 로그인 창 옵션 생성
         function initLoginOptions() {
             const classSelect = document.getElementById('login-class');
             const voterClassSelect = document.getElementById('voter-class');
@@ -582,7 +616,6 @@
             }
         }
 
-        // 글자수 카운터 이벤트 연결
         function initCharCounter() {
             const textarea = document.getElementById('input-intent');
             const counter = document.getElementById('char-count');
@@ -592,7 +625,7 @@
         }
 
         // --- 3. 화면 렌더링 컨트롤러 ---
-        function renderApp() {
+        async function renderApp() {
             const viewLogin = document.getElementById('view-login');
             const viewSubmit = document.getElementById('view-submit');
             const viewVoteLogin = document.getElementById('view-vote-login');
@@ -629,6 +662,18 @@
                     viewVoteLogin.classList.remove('hidden');
                 } else {
                     viewVote.classList.remove('hidden');
+                    // 투표 화면 진입 시 최신 목록 직접 조회 보장
+                    if (isCloudReady && db) {
+                        try {
+                            const snap = await getDocs(collection(db, 'cake_entries'));
+                            const list = [];
+                            snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+                            list.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+                            appState.entries = list;
+                        } catch (e) {
+                            console.error("투표 목록 조회 오류:", e);
+                        }
+                    }
                     renderVotingPage();
                 }
             }
@@ -695,10 +740,9 @@
 
             const studentKey = `${className}-${studentNumber}`;
 
-            // 클라우드에서 최신 투표 기록 한 번 더 직접 확인 (동시 접속 중복 방지)
-            if (isCloudReady && currentAuthUser) {
+            if (isCloudReady && db) {
                 try {
-                    const voteDoc = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'vote_records', studentKey));
+                    const voteDoc = await getDoc(doc(db, 'vote_records', studentKey));
                     if (voteDoc.exists()) {
                         appState.votedRecords[studentKey] = voteDoc.data().cakeId;
                     }
@@ -726,7 +770,7 @@
             renderApp();
         };
 
-        // --- 4. 이미지 업로드 및 자동 리사이징 압축 (클라우드 문서 1MB 제한 최적화) ---
+        // --- 4. 이미지 업로드 및 자동 리사이징 압축 ---
         window.previewImage = function(event) {
             const file = event.target.files[0];
             if (!file) return;
@@ -735,9 +779,8 @@
             reader.onload = function(e) {
                 const img = new Image();
                 img.onload = function() {
-                    // 클라우드 문서 용량 제한(1MB)을 안전하게 지키기 위해 최대 650px, 품질 0.72로 최적화
                     const canvas = document.createElement('canvas');
-                    const MAX_SIZE = 650;
+                    const MAX_SIZE = 550;
                     let width = img.width;
                     let height = img.height;
 
@@ -758,7 +801,15 @@
                     const ctx = canvas.getContext('2d');
                     ctx.drawImage(img, 0, 0, width, height);
 
-                    currentUploadedBase64 = canvas.toDataURL('image/jpeg', 0.72);
+                    // 용량 안전장치 (Firestore 1MB 한도 대비 최대 700KB 이하로 자동 압축)
+                    let quality = 0.72;
+                    let dataUrl = canvas.toDataURL('image/jpeg', quality);
+                    while (dataUrl.length > 700000 && quality > 0.3) {
+                        quality -= 0.1;
+                        dataUrl = canvas.toDataURL('image/jpeg', quality);
+                    }
+
+                    currentUploadedBase64 = dataUrl;
 
                     document.getElementById('image-preview').src = currentUploadedBase64;
                     document.getElementById('upload-placeholder').classList.add('hidden');
@@ -769,7 +820,7 @@
             reader.readAsDataURL(file);
         };
 
-        // --- 5. 학생 작품 제출 처리 (클라우드 저장) ---
+        // --- 5. 학생 작품 제출 처리 (클라우드 저장 필수 검증) ---
         window.handleSubmission = async function(event) {
             event.preventDefault();
 
@@ -785,7 +836,7 @@
 
             const submitBtn = document.getElementById('submit-btn');
             submitBtn.disabled = true;
-            submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>클라우드에 업로드 중...</span>`;
+            submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>저장 중...</span>`;
 
             const { className, groupName, leaderName } = appState.currentUser;
             const intent = document.getElementById('input-intent').value.trim();
@@ -801,10 +852,12 @@
             };
 
             try {
-                if (isCloudReady && currentAuthUser) {
-                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'cake_entries'), newEntryData);
+                if (isCloudReady && db) {
+                    await addDoc(collection(db, 'cake_entries'), newEntryData);
                 } else {
+                    // 클라우드 권한 설정 전 임시 로컬 저장
                     appState.entries.push({ id: 'local_' + Date.now(), ...newEntryData });
+                    saveLocalFallback();
                 }
 
                 // 폼 초기화
@@ -816,12 +869,18 @@
 
                 showAlert(
                     "작품 제출 완료!",
-                    `[${className} ${groupName}]의 케이크 디자인이 성공적으로 등록되었습니다.\n선생님이 투표 페이지로 전환하면 모든 학생이 투표에 참여할 수 있습니다!`,
+                    isCloudReady 
+                        ? `[${className} ${groupName}]의 케이크 디자인이 클라우드에 안전하게 저장되었습니다.`
+                        : `[${className} ${groupName}]의 케이크가 현재 브라우저에 임시 저장되었습니다.\n(여러 기기에서 함께 보려면 Firebase Firestore 규칙을 'allow read, write: if true;'로 게시해주세요!)`,
                     "🎂"
                 );
             } catch (error) {
                 console.error("작품 제출 실패:", error);
-                showAlert("제출 오류", "작품 업로드 중 문제가 발생했습니다. 사진 용량을 줄이거나 다시 시도해주세요.", "⚠️");
+                showAlert(
+                    "제출 실패 (권한 설정 필요)",
+                    `Firebase Firestore 보안 규칙(Rules)이 닫혀 있습니다.\n콘솔 > Firestore Database > 규칙 탭에서\n'allow read, write: if true;'로 변경 후 [게시]를 눌러주세요!`,
+                    "⚠️"
+                );
             } finally {
                 submitBtn.disabled = false;
                 submitBtn.innerHTML = `<i class="fa-solid fa-paper-plane"></i><span>작품 제출 완료하기</span>`;
@@ -907,7 +966,7 @@
             }).join('');
         }
 
-        // 투표 실행 (클라우드 원자적 득표 증가 및 학번 중복 방지 기록)
+        // 투표 실행
         window.castVote = function(id) {
             const voter = appState.currentVoter;
             if (!voter) {
@@ -932,29 +991,28 @@
                 `[${voter.className} ${voter.studentNumber} ${voter.studentName}] 학생,\n선택한 작품에 투표하시겠습니까?\n(투표 후에는 변경하거나 다시 투표할 수 없습니다.)`,
                 async () => {
                     try {
-                        if (isCloudReady && currentAuthUser) {
-                            const voteRecordRef = doc(db, 'artifacts', appId, 'public', 'data', 'vote_records', voter.studentKey);
+                        if (isCloudReady && db) {
+                            const voteRecordRef = doc(db, 'vote_records', voter.studentKey);
                             const existingVote = await getDoc(voteRecordRef);
                             if (existingVote.exists()) {
                                 showAlert("중복 투표 차단", "이미 투표 처리가 완료된 학번입니다.", "🚫");
                                 return;
                             }
 
-                            // 1) 학번 투표 완료 문서 저장
                             await setDoc(voteRecordRef, {
                                 cakeId: id,
                                 studentName: voter.studentName,
                                 votedAt: new Date().toISOString()
                             });
 
-                            // 2) 해당 케이크 득표수 +1 원자적 증가 (동시 투표 시 표 유실 방지)
-                            const cakeDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'cake_entries', id);
+                            const cakeDocRef = doc(db, 'cake_entries', id);
                             await updateDoc(cakeDocRef, {
                                 votes: increment(1)
                             });
                         } else {
-                            entry.votes = (entry.votes || 0) + 1;
                             appState.votedRecords[voter.studentKey] = id;
+                            entry.votes = (entry.votes || 0) + 1;
+                            saveLocalFallback();
                             renderVotingPage();
                         }
 
@@ -969,7 +1027,7 @@
                         );
                     } catch (error) {
                         console.error("투표 처리 오류:", error);
-                        showAlert("오류", "투표 전송 중 일시적인 문제가 발생했습니다. 다시 시도해주세요.", "⚠️");
+                        showAlert("투표 오류", `에러 코드: ${error.code}\n${error.message}`, "⚠️");
                     }
                 }
             );
@@ -1018,25 +1076,27 @@
             renderApp();
         };
 
-        // 화면 모드 전환 (클라우드에 저장하여 모든 학생 기기 화면을 동시에 전환)
         window.setAppMode = async function(newMode) {
             appState.mode = newMode;
             appState.currentUser = null;
             appState.currentVoter = null;
 
-            if (isCloudReady && currentAuthUser) {
+            if (isCloudReady && db) {
                 try {
-                    const settingsDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'contest_meta', 'settings');
+                    const settingsDocRef = doc(db, 'contest_meta', 'settings');
                     await setDoc(settingsDocRef, { mode: newMode }, { merge: true });
                 } catch (e) {
                     console.error("모드 전환 동기화 오류:", e);
+                    saveLocalFallback();
                 }
+            } else {
+                saveLocalFallback();
             }
 
             renderAdminDashboard();
             
             const modeName = newMode === 'submit' ? '1단계: 작품 제출 페이지' : '2단계: 투표 페이지';
-            showAlert("화면 전환 완료", `모든 접속 기기의 학생 화면이 [${modeName}]로 실시간 전환되었습니다.`, "✅");
+            showAlert("화면 전환 완료", `학생 화면이 [${modeName}]로 전환되었습니다.`, "✅");
         };
 
         function renderAdminDashboard() {
@@ -1104,10 +1164,11 @@
         // 개별 작품 삭제
         window.deleteEntry = function(id) {
             showConfirm("작품 삭제", "정말 이 모둠의 출품작을 삭제하시겠습니까?", async () => {
-                if (isCloudReady && currentAuthUser) {
-                    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'cake_entries', id));
+                if (isCloudReady && db && !id.startsWith('local_')) {
+                    await deleteDoc(doc(db, 'cake_entries', id));
                 } else {
                     appState.entries = appState.entries.filter(e => e.id !== id);
+                    saveLocalFallback();
                     renderAdminDashboard();
                 }
             });
@@ -1115,16 +1176,16 @@
 
         // 전체 데이터 초기화
         window.confirmResetAll = function() {
-            showConfirm("전체 초기화", "클라우드에 저장된 모든 케이크 사진과 투표 기록이 삭제됩니다.\n계속하시겠습니까?", async () => {
-                if (isCloudReady && currentAuthUser) {
-                    const deleteEntries = appState.entries.map(e => 
-                        deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'cake_entries', e.id))
-                    );
+            showConfirm("전체 초기화", "저장된 모든 케이크 사진과 투표 기록이 삭제됩니다.\n계속하시겠습니까?", async () => {
+                if (isCloudReady && db) {
+                    const deleteEntries = appState.entries
+                        .filter(e => !e.id.startsWith('local_'))
+                        .map(e => deleteDoc(doc(db, 'cake_entries', e.id)));
                     const deleteVotes = Object.keys(appState.votedRecords).map(key => 
-                        deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'vote_records', key))
+                        deleteDoc(doc(db, 'vote_records', key))
                     );
                     await Promise.all([...deleteEntries, ...deleteVotes]);
-                    await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'contest_meta', 'settings'), { mode: 'submit' });
+                    await setDoc(doc(db, 'contest_meta', 'settings'), { mode: 'submit' });
                 }
 
                 appState.entries = [];
@@ -1132,12 +1193,13 @@
                 appState.mode = 'submit';
                 appState.currentUser = null;
                 appState.currentVoter = null;
+                saveLocalFallback();
                 renderAdminDashboard();
                 showAlert("초기화 완료", "모든 데이터가 깨끗하게 초기화되었습니다.", "✨");
             });
         };
 
-        // 테스트용 샘플 데이터 생성기 (선생님 시연용)
+        // 테스트용 샘플 데이터 생성기
         window.loadSampleData = async function() {
             const createCakeSVG = (bgColor, cakeColor, decoText) => {
                 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">
@@ -1183,13 +1245,18 @@
                 }
             ];
 
-            if (isCloudReady && currentAuthUser) {
-                await Promise.all(samples.map(s => addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'cake_entries'), s)));
-            } else {
-                appState.entries = [...appState.entries, ...samples.map((s, i) => ({ id: 'sample_' + Date.now() + i, ...s }))];
-                renderAdminDashboard();
+            try {
+                if (isCloudReady && db) {
+                    await Promise.all(samples.map(s => addDoc(collection(db, 'cake_entries'), s)));
+                } else {
+                    samples.forEach((s, i) => appState.entries.push({ id: 'local_sample_' + Date.now() + i, ...s }));
+                    saveLocalFallback();
+                    renderAdminDashboard();
+                }
+                showAlert("샘플 등록 완료", "3반 2모둠, 7반 5모둠, 11반 4모둠의 예시 케이크 데이터가 추가되었습니다!", "🍰");
+            } catch (e) {
+                showAlert("샘플 등록 오류", `에러 코드: ${e.code}\n${e.message}`, "⚠️");
             }
-            showAlert("샘플 등록 완료", "3반 2모둠, 7반 5모둠, 11반 4모둠의 예시 케이크 데이터가 추가되었습니다!", "🍰");
         };
 
         // --- 8. 모달 및 유틸리티 함수 ---
